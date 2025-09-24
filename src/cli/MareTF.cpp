@@ -1,4 +1,4 @@
-// ReSharper disable CppDFATimeOver
+﻿// ReSharper disable CppDFATimeOver
 // ReSharper disable CppUseStructuredBinding
 
 #include <algorithm>
@@ -36,6 +36,9 @@
 #include "../common/Common.h"
 #include "../common/Config.h"
 #include "../common/EnumMappings.h"
+
+#include "ktx.h"
+#include "FileStream.h"
 
 using namespace std::literals;
 
@@ -181,6 +184,93 @@ template<> tferr_t& tferr_t::operator<<<tfendl_t>(const tfendl_t&) {
 
 } // namespace
 
+
+template<typename T>
+void rotate90Clockwise1D(T* src, T* dst, int width, int height) {
+	for (int y = 0; y < height; ++y) {
+		for (int x = 0; x < width; ++x) {
+			int newX = height - 1 - y;
+			int newY = x;
+			dst[newY * height + newX] = src[y * width + x];
+		}
+	}
+}
+
+// 90度逆时针旋转（一维数组）
+template<typename T>
+void rotate90Counterclockwise1D(T* src, T* dst, int width, int height) {
+	for (int y = 0; y < height; ++y) {
+		for (int x = 0; x < width; ++x) {
+			int newX = y;  // 原y坐标变为新x坐标
+			int newY = width - 1 - x;  // 原x坐标反向变为新y坐标
+			dst[newY * height + newX] = src[y * width + x];
+		}
+	}
+}
+
+// 180度旋转（创建新数组）
+template<typename T>
+void rotate1801D(const T* src, T* dst, int width, int height) {
+	int totalPixels = width * height;
+	for (int i = 0; i < totalPixels; ++i) {
+		int srcY = i / width;
+		int srcX = i % width;
+		int dstIndex = (height - 1 - srcY) * width + (width - 1 - srcX);
+		dst[dstIndex] = src[i];
+	}
+}
+
+KTX_error_code set_ktx_image_data(int miplevel, int face, int width, int height, int depth, ktx_uint64_t faceLodSize, void* pixels, void* userdata) {
+	auto& vtf = *(vtfpp::VTF*)(userdata);
+	assert(width == height);
+
+	auto format = vtf.getFormat();
+	assert(format == vtfpp::ImageFormat::RGBA16161616F);
+	if (depth == 1) {
+		
+		std::vector<std::int64_t> imageData(width * height);
+		std::span<std::int64_t> srcData((std::int64_t*)pixels, imageData.size());
+		
+		{ // fixup cubemap
+	
+			int size = min(width, height);
+			if (face == 0) {
+				face = 2;
+				rotate1801D(srcData.data(), imageData.data(), width, height);
+			}
+			else if (face == 1) {
+				face = 3;
+				imageData.assign(srcData.begin(), srcData.end());
+			}
+			else if (face == 2) {
+				face = 4;
+				rotate90Counterclockwise1D(srcData.data(), imageData.data(), width, height);
+			}
+			else if (face == 3) {
+				face = 5;
+				rotate90Counterclockwise1D(srcData.data(), imageData.data(), width, height);
+			}
+			else if (face == 4) {
+				face = 0;
+				rotate90Counterclockwise1D(srcData.data(), imageData.data(), width, height);
+			}
+			else if (face == 5) {
+				face = 1;
+				rotate90Clockwise1D(srcData.data(), imageData.data(), width, height);
+			}
+		}
+
+		if (!vtf.setImage(std::span((std::byte*)imageData.data(), imageData.size() * sizeof(std::int64_t)), format,
+			width, height, 
+			vtfpp::ImageConversion::ResizeFilter::DEFAULT, 
+			miplevel, 0, face)) {
+			KTX_error_code::KTX_FILE_DATA_ERROR;
+		}
+	}
+	return KTX_error_code::KTX_SUCCESS;
+}
+
+
 int main(int argc, const char* const argv[]) {
 #ifdef _WIN32
 	SetConsoleOutputCP(CP_UTF8); // Set up console to show UTF-8 characters
@@ -204,7 +294,7 @@ int main(int argc, const char* const argv[]) {
 		.help("The mode to run the program in. This determines what arguments are processed. Valid options:"
 		      R"( "create", "edit", "extract", and "info". "convert" is also permissible and is an alias of "create")"
 		      " for vtex2 compatibility.")
-		.choices("create", "convert", "edit", "extract", "info")
+		.choices("create", "convert", "edit", "extract", "info", "ktx2vtf")
 		.required()
 		.store_into(mode);
 
@@ -1152,7 +1242,8 @@ int main(int argc, const char* const argv[]) {
 			}
 		};
 
-		if (mode == "create" || mode == "convert") {
+		bool ktx2vtf = mode == "ktx2vtf";
+		if (mode == "create" || mode == "convert" || ktx2vtf) {
 			const auto create = [&](const std::string& currentInputPath) {
 				// Check output path
 				if (outputPath.empty()) {
@@ -1318,6 +1409,39 @@ int main(int argc, const char* const argv[]) {
 
 				// Start stopwatch
 				::ElapsedTime stopwatch;
+
+				if (ktx2vtf) {
+					options.isCubeMap = true;
+					options.computeMips = true;
+					options.outputFormat = vtfpp::VTF::FORMAT_UNCHANGED;
+
+					ktxTexture* pTex = nullptr;
+					ktxTexture_CreateFromNamedFile(currentInputPath.data(), KTX_TEXTURE_CREATE_LOAD_IMAGE_DATA_BIT, &pTex);
+
+					assert(pTex);
+
+					vtfpp::VTF vtf = vtfpp::VTF::create(vtfpp::ImageFormat::RGBA16161616F, pTex->baseWidth, pTex->baseHeight, options);
+					vtf.setFaceCount(true);
+
+					// Set faces
+					if (ktxTexture_IterateLevelFaces(pTex, set_ktx_image_data, &vtf) != KTX_SUCCESS) {
+						return EXIT_FAILURE;
+					}
+					
+
+					ktxTexture_Destroy(pTex);
+
+					// Set resources
+					handleSettingResourcesForVTF(vtf, false);
+
+					options.outputFormat = vtfpp::VTF::FORMAT_UNCHANGED;
+					if (!vtf.bake(outputPath)) {
+						return EXIT_FAILURE;
+					}
+					const auto elapsed = stopwatch.get().count();
+					tfout << BOLD << currentInputPath << END << " was CUBE'd in " << CYAN << elapsed << "ms" << END << (noPrettyFormatting ? "" : " 📦") << tfendl;
+					return EXIT_SUCCESS;
+				}
 
 				// Special case for HDRI -> cubemap conversion
 				if (hdri) {
@@ -2342,6 +2466,9 @@ int main(int argc, const char* const argv[]) {
 				return out;
 			}
 			throw std::invalid_argument{"Input path is not a file or directory!"};
+		}
+		if (mode == "ktx2vtf") {
+
 		}
 	} catch (const std::exception& e) {
 		if (argc > 1) {
